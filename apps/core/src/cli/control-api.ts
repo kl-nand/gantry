@@ -17,6 +17,7 @@ export async function controlApiRequest(
     body?: unknown;
     contentType?: string;
     missingKeyMessage?: string;
+    signal?: AbortSignal;
   },
 ): Promise<unknown> {
   const env = readRuntimeControlEnv(runtimeHome);
@@ -41,6 +42,7 @@ export async function controlApiRequest(
         path: `${url.pathname}${url.search}`,
         socketPath,
         method: input.method,
+        signal: input.signal,
         headers: {
           authorization: `Bearer ${apiKey}`,
           accept: 'application/json',
@@ -54,6 +56,7 @@ export async function controlApiRequest(
       },
       (res) => {
         const chunks: Buffer[] = [];
+        res.on('error', reject);
         res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
         res.on('end', () => {
           const parsed = parseJson(Buffer.concat(chunks).toString('utf-8'));

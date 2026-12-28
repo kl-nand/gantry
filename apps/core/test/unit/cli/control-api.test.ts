@@ -196,6 +196,37 @@ describe('control API CLI client auth', () => {
     );
   });
 
+  it('stops waiting for a response when the caller aborts', async () => {
+    process.env.GANTRY_CONTROL_API_KEYS_JSON = JSON.stringify([
+      {
+        kid: 'k1',
+        token: 'json-token',
+        appId: 'app-one',
+        scopes: ['sessions:read'],
+      },
+    ]);
+    const controller = new AbortController();
+
+    await withControlServer(
+      (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{', () => controller.abort());
+      },
+      async (baseUrl) => {
+        process.env.GANTRY_CONTROL_BASE_URL = baseUrl;
+        const { controlApiRequest } = await import('@core/cli/control-api.js');
+
+        await expect(
+          controlApiRequest(makeTempDir(), {
+            method: 'GET',
+            path: '/v1/sessions',
+            signal: controller.signal,
+          }),
+        ).rejects.toThrow();
+      },
+    );
+  });
+
   it('selects the first JSON token with a valid app id and supported scopes', async () => {
     process.env.GANTRY_CONTROL_API_KEYS_JSON = JSON.stringify([
       {

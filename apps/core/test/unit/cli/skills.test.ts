@@ -242,4 +242,36 @@ describe('skill CLI', () => {
       'Skill Installed',
     );
   });
+
+  it('stops waiting when Gantry does not answer and says what to do next', async () => {
+    const zipPath = path.join(makeTempDir(), 'skill.zip');
+    fs.writeFileSync(zipPath, Buffer.from([7]));
+    const timeout = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal);
+    const port = await listen((req, res) => {
+      if (req.method === 'POST') {
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ skill: { id: 'skill:one' } }));
+        return;
+      }
+      timeout.abort();
+    });
+    process.env.GANTRY_CONTROL_API_KEYS_JSON = JSON.stringify([
+      {
+        kid: 'cli-test',
+        token: 'test-key',
+        appId: 'default',
+        scopes: ['skills:admin'],
+      },
+    ]);
+    process.env.GANTRY_CONTROL_PORT = String(port);
+
+    const { runSkillCommand } = await import('@core/cli/skills.js');
+
+    await expect(
+      runSkillCommand(makeTempDir(), ['install', zipPath, '--agent', 'main']),
+    ).rejects.toThrow(
+      /Gantry may still finish the work.*gantry agent access show main/,
+    );
+  });
 });
