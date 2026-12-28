@@ -14,7 +14,9 @@ import {
 import { SkillService } from '../../../application/skills/skill-service.js';
 import { getRuntimeStorage } from '../../../adapters/storage/postgres/runtime-store.js';
 import type { AgentId } from '../../../domain/agent/agent.js';
+import { folderForAgentId } from '../../../domain/agent/agent-folder-id.js';
 import type { AppId } from '../../../domain/app/app.js';
+import { logger } from '../../../infrastructure/logging/logger.js';
 import type {
   AgentSkillBinding,
   SkillCatalogItem,
@@ -33,6 +35,29 @@ import {
 function service(): SkillService {
   const storage = getRuntimeStorage();
   return new SkillService(storage.repositories.skills, storage.skillArtifacts);
+}
+
+// A failed sync can fail after the new settings were saved. Those settings are
+// applied again later, so detaching the skill then would contradict them. When
+// the saved settings cannot be read, keep the attachment for the same reason.
+async function savedSettingsMayIncludeSkill(
+  ctx: ControlRouteContext,
+  input: { appId: AppId; agentId: AgentId; skillId: SkillId },
+): Promise<boolean> {
+  try {
+    const latest =
+      await getRuntimeStorage().repositories.settingsRevisions.getLatestSettingsRevision(
+        input.appId,
+      );
+    if (!latest) return false;
+    const { agents } = ctx.agentSettings.decodeRevisionDocument(
+      latest.settingsDocument,
+    );
+    const sources = agents[folderForAgentId(input.agentId) ?? '']?.sources;
+    return sources?.skills.some(({ id }) => id === input.skillId) ?? false;
+  } catch {
+    return true;
+  }
 }
 
 export async function handleSkillRoutes(
@@ -207,34 +232,41 @@ export async function handleSkillRoutes(
     const agentId = decodeURIComponent(agentSkillMatch[1]) as AgentId;
     const skillId = decodeURIComponent(agentSkillMatch[2]) as SkillId;
     const skillService = service();
-    let binding: AgentSkillBinding | undefined;
+    let undoBinding: (() => Promise<void>) | undefined;
     try {
       await requireAgentInApp({
         appId,
         agentId,
       });
-      binding = await skillService.bindSkillToAgent({
+      const { binding, undo } = await skillService.bindSkillToAgentWithUndo({
         appId,
         agentId,
         skillId,
       });
+      undoBinding = undo;
       await ctx.syncSettingsFromProjection(appId);
       sendJson(res, 200, { binding: bindingToResponse(binding) });
     } catch (error) {
-      if (binding) {
-        await skillService
-          .unbindSkillFromAgent({
-            appId,
-            agentId,
-            skillId,
-          })
-          .catch(() => undefined);
+      const message =
+        error instanceof Error ? error.message : 'Skill binding failed';
+      const saved =
+        undoBinding !== undefined &&
+        (await savedSettingsMayIncludeSkill(ctx, { appId, agentId, skillId }));
+      if (undoBinding && !saved) {
+        await undoBinding().catch(() =>
+          logger.warn(
+            { appId, agentId, skillId },
+            'Could not undo a skill attachment after a failed settings sync',
+          ),
+        );
       }
       sendError(
         res,
         400,
         'INVALID_REQUEST',
-        error instanceof Error ? error.message : 'Skill binding failed',
+        saved
+          ? `The skill stays attached, but applying the settings did not finish: ${message}`
+          : message,
       );
     }
     return true;
