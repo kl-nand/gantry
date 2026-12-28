@@ -23,6 +23,7 @@ import {
 } from './restart-sync.js';
 import { activateRuntimeModelAliases } from './runtime-settings.js';
 import { normalizeConfiguredCapabilitiesInSettings } from './configured-capability-normalization.js';
+import { startSettingsSyncStep } from './settings-sync-timing.js';
 import type { RuntimeSettings } from './runtime-settings-types.js';
 import { nextMcpCapabilityGrantTokens } from './mcp-capability-grant-provenance.js';
 import {
@@ -213,6 +214,7 @@ export async function applySettingsRevisionWithMcpFenceRecovery(input: {
       if (!latest || latest.revision <= revision.revision) {
         throw new Error(
           'MCP fence recovery did not publish a successor settings revision.',
+          { cause: err },
         );
       }
       revision = latest;
@@ -557,7 +559,9 @@ async function projectRequiredSettingsRevision(input: {
   expectedMcpBindingAgentIds?: AgentId[];
   expectedMcpBindings?: McpBindingAuthorityPrecondition[];
 }): Promise<RuntimeSettings> {
+  const leaseAcquired = startSettingsSyncStep('leaseWait');
   return withSettingsProjectorLease(input.leases, input.appId, async () => {
+    leaseAcquired();
     const head =
       await input.revisionMirror.settingsRevisions.getLatestSettingsRevision(
         input.appId,
@@ -597,5 +601,5 @@ async function projectRequiredSettingsRevision(input: {
     });
     activateRuntimeModelAliases(appliedSettings);
     return appliedSettings;
-  });
+  }).finally(leaseAcquired);
 }
