@@ -53,7 +53,12 @@ export type EffectiveControlRuntimeSettings = ControlPlaneStorageSettings &
 export type ControlAgentSettingsView = {
   agents: Record<
     string,
-    { persona?: string; delegates: string[]; accessPreset?: string }
+    {
+      persona?: string;
+      delegates: string[];
+      accessPreset?: string;
+      sources?: { skills: ReadonlyArray<{ id: string }> };
+    }
   >;
 };
 

@@ -146,6 +146,45 @@ export class SkillService {
     return binding;
   }
 
+  /**
+   * Binds the skill and returns an undo that puts back only what this call
+   * changed. The undo leaves alone any binding that was changed after it.
+   */
+  async bindSkillToAgentWithUndo(input: {
+    appId: AppId;
+    agentId: AgentId;
+    skillId: SkillId;
+  }): Promise<{ binding: AgentSkillBinding; undo: () => Promise<void> }> {
+    const scope = { appId: input.appId, agentId: input.agentId };
+    const activeBefore = (
+      await this.skills.listAgentSkillBindings(scope)
+    ).filter((binding) => binding.status === 'active');
+    const binding = await this.bindSkillToAgent(input);
+    const undo = async () => {
+      // Storage returns timestamps in its own text format, so compare times.
+      const changedAt = Date.parse(binding.updatedAt);
+      const changedHere = new Map(
+        (await this.skills.listAgentSkillBindings(scope))
+          .filter((current) => Date.parse(current.updatedAt) === changedAt)
+          .map((current) => [current.skillId, current]),
+      );
+      const wasActive = activeBefore.some(
+        (previous) => previous.skillId === input.skillId,
+      );
+      if (!wasActive && changedHere.has(input.skillId)) {
+        await this.unbindSkillFromAgent(input);
+      }
+      for (const previous of activeBefore) {
+        if (changedHere.get(previous.skillId)?.status !== 'disabled') continue;
+        await this.skills.saveAgentSkillBinding({
+          ...previous,
+          updatedAt: nowIso(),
+        });
+      }
+    };
+    return { binding, undo };
+  }
+
   private async disableActiveMaterializationCollisions(input: {
     appId: AppId;
     agentId: AgentId;

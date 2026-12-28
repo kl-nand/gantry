@@ -12,6 +12,11 @@ import {
   type SkillCatalogItemResponse,
 } from '@gantry/contracts';
 import { syncRuntimeSettingsFromProjection } from '@core/config/index.js';
+import { createDefaultRuntimeSettings } from '@core/config/settings/runtime-settings-defaults.js';
+import {
+  settingsFromRevisionDocument,
+  settingsToRevisionDocument,
+} from '@core/config/settings/settings-revision-document.js';
 import { semanticCapabilityInputSchema } from '@core/shared/semantic-capabilities.js';
 import { createClient } from '../../../../packages/sdk/src/index.js';
 
@@ -22,6 +27,7 @@ const state = vi.hoisted(() => ({
   skills: new Map<string, StoredSkill>(),
   bindings: new Map<string, any>(),
   secrets: new Map<string, any>(),
+  savedSettings: null as { settingsDocument: Record<string, unknown> } | null,
 }));
 
 vi.mock('@core/config/index.js', () => ({
@@ -100,7 +106,11 @@ vi.mock('@core/adapters/storage/postgres/runtime-store.js', async () => {
       const key = `${input.appId}:${input.agentId}:${input.skillId}`;
       const existing = state.bindings.get(key);
       if (!existing) return null;
-      const disabled = { ...existing, status: 'disabled' };
+      const disabled = {
+        ...existing,
+        status: 'disabled',
+        updatedAt: input.updatedAt,
+      };
       state.bindings.set(key, disabled);
       return disabled;
     }),
@@ -230,6 +240,9 @@ vi.mock('@core/adapters/storage/postgres/runtime-store.js', async () => {
           listConversationApproversForConversations: vi.fn(async () => []),
         },
         capabilitySecrets: capabilitySecretsRepo,
+        settingsRevisions: {
+          getLatestSettingsRevision: vi.fn(async () => state.savedSettings),
+        },
         ownerAttention: { record: vi.fn(async () => undefined) },
         pendingAccessRequests: {
           insertPending: vi.fn(async () => undefined),
@@ -258,6 +271,7 @@ describe('skill registry integration flow', () => {
     state.skills.clear();
     state.bindings.clear();
     state.secrets.clear();
+    state.savedSettings = null;
   });
 
   afterEach(() => {
@@ -474,6 +488,128 @@ describe('skill registry integration flow', () => {
     } finally {
       await server.close();
     }
+  });
+
+  describe('when settings sync fails after a skill is attached', () => {
+    const bindingStatuses = () =>
+      Object.fromEntries(
+        [...state.bindings.values()].map((binding) => [
+          binding.skillId,
+          binding.status,
+        ]),
+      );
+
+    function storeSkill(id: string, name: string) {
+      const now = new Date(0).toISOString();
+      state.skills.set(id, {
+        id,
+        appId: 'app-one',
+        name,
+        source: 'admin_uploaded',
+        status: 'installed',
+        promptRefs: [],
+        toolIds: [],
+        workflowRefs: [],
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    function storeActiveBinding(skillId: string) {
+      // Postgres returns timestamps in this format, not as ISO strings.
+      const now = '2026-01-01 00:00:00+00';
+      state.bindings.set(`app-one:agent:one:${skillId}`, {
+        id: `agent-skill-binding:agent:one:${skillId}`,
+        appId: 'app-one',
+        agentId: 'agent:one',
+        skillId,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    async function attachWithFailingSync(skillId: string): Promise<unknown> {
+      vi.mocked(syncRuntimeSettingsFromProjection).mockRejectedValueOnce(
+        new Error('settings sync failed'),
+      );
+      const server = await startTestControlServer({
+        token: 'token-skills',
+        appId: 'app-one',
+        scopes: ['skills:admin'],
+        agentSettings: {
+          decodeRevisionDocument: settingsFromRevisionDocument,
+        } as never,
+      });
+      const client = createClient({
+        apiKey: server.token,
+        baseUrl: server.baseUrl,
+        timeoutMs: 3000,
+      });
+      try {
+        return await client.agents.skills.enable('agent:one', skillId).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      } finally {
+        await server.close();
+      }
+    }
+
+    it('keeps a skill that was already attached', async () => {
+      storeSkill('skill:installed', 'Installed Skill');
+      storeActiveBinding('skill:installed');
+
+      const error = await attachWithFailingSync('skill:installed');
+
+      expect(error).toMatchObject({ code: 'INVALID_REQUEST' });
+      expect(bindingStatuses()).toEqual({ 'skill:installed': 'active' });
+    });
+
+    it('turns the replaced skill back on', async () => {
+      storeSkill('skill:old', 'Shared Name');
+      storeSkill('skill:new', 'Shared Name');
+      storeActiveBinding('skill:old');
+
+      const error = await attachWithFailingSync('skill:new');
+
+      expect(error).toMatchObject({ code: 'INVALID_REQUEST' });
+      expect(bindingStatuses()).toEqual({
+        'skill:old': 'active',
+        'skill:new': 'disabled',
+      });
+    });
+
+    it('keeps the new skill when the saved settings already include it', async () => {
+      storeSkill('skill:installed', 'Installed Skill');
+      state.savedSettings = {
+        settingsDocument: {
+          ...settingsToRevisionDocument(createDefaultRuntimeSettings()),
+          agents: {
+            one: {
+              name: 'Agent One',
+              access: {
+                preset: 'full',
+                sources: {
+                  skills: [{ id: 'skill:installed' }],
+                  mcp_servers: [],
+                  tools: [],
+                },
+                selections: [],
+              },
+            },
+          },
+        },
+      };
+
+      const error = await attachWithFailingSync('skill:installed');
+
+      expect(error).toMatchObject({
+        code: 'INVALID_REQUEST',
+        message: expect.stringContaining('The skill stays attached'),
+      });
+      expect(bindingStatuses()).toEqual({ 'skill:installed': 'active' });
+    });
   });
 
   it('rejects cross-app skill actions before artifact or binding mutation', async () => {
