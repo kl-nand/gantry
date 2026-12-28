@@ -30,6 +30,11 @@ import type {
   RuntimeSettings,
 } from './runtime-settings-types.js';
 import { parseSemanticCapabilityRule } from '../../shared/semantic-capability-ids.js';
+import {
+  setSettingsSyncCount,
+  timeSettingsSyncStep,
+  withSettingsSyncTiming,
+} from './settings-sync-timing.js';
 import { mcpCapabilityGrantTokenKey } from './mcp-capability-grant-provenance.js';
 import {
   capturePendingMcpSourceEdits,
@@ -119,10 +124,12 @@ export async function applyRuntimeSettingsDesiredState(input: {
     if (!reconcileBeforeSave) {
       saveRuntimeSettings(input.runtimeHome, settings);
     }
-    const reconcile = await service.reconcile(reconcileSettings, {
-      expectedMcpBindingAgentIds,
-      expectedMcpBindings: input.expectedMcpBindings,
-    });
+    const reconcile = await timeSettingsSyncStep('reconcile', () =>
+      service.reconcile(reconcileSettings, {
+        expectedMcpBindingAgentIds,
+        expectedMcpBindings: input.expectedMcpBindings,
+      }),
+    );
     // Stored RunCommand grants a tightened validator rejects are tolerated on
     // every load path (they crash-loop startup otherwise); other invalid
     // references stay hard.
@@ -138,7 +145,7 @@ export async function applyRuntimeSettingsDesiredState(input: {
     if (reconcileBeforeSave) {
       saveRuntimeSettings(input.runtimeHome, settings);
     }
-    await input.reloadRuntimeState?.();
+    await timeSettingsSyncStep('reload', () => input.reloadRuntimeState?.());
     activateRuntimeModelAliases(settings);
     return settings;
   } catch (err) {
@@ -153,7 +160,7 @@ export async function applyRuntimeSettingsDesiredState(input: {
   }
 }
 
-export async function syncRuntimeSettingsFromProjection(input: {
+type ProjectionSyncInput = {
   runtimeHome: string;
   ops: SettingsDesiredStateOps;
   repositories: SettingsDesiredStateRepositories;
@@ -164,15 +171,27 @@ export async function syncRuntimeSettingsFromProjection(input: {
   createdBy?: string;
   overrides?: ProjectionSettingsOverrides;
   leases?: RuntimeLeasePort;
-}): Promise<void> {
+};
+
+export async function syncRuntimeSettingsFromProjection(
+  input: ProjectionSyncInput,
+): Promise<void> {
+  await withSettingsSyncTiming(input, () => runProjectionSync(input));
+}
+
+async function runProjectionSync(input: ProjectionSyncInput): Promise<void> {
+  const { settingsRevisions } = input;
   const service = new SettingsDesiredStateService({
     ops: input.ops,
     repositories: input.repositories,
     appId: input.appId,
   });
   for (let attempt = 0; attempt <= MAX_STALE_SETTINGS_RETRIES; attempt += 1) {
+    setSettingsSyncCount('attempts', attempt + 1);
     const settings = loadRuntimeSettings(input.runtimeHome);
-    const exported = await service.exportCurrent(settings);
+    const exported = await timeSettingsSyncStep('export', () =>
+      service.exportCurrent(settings),
+    );
     const agentModel = input.overrides?.agentModel;
     if (agentModel) {
       exported.agents[agentModel.folder].model =
@@ -185,7 +204,7 @@ export async function syncRuntimeSettingsFromProjection(input: {
         account.runtimeSecretRefs = providerAccountOverride.runtimeSecretRefs;
       }
     }
-    if (input.settingsRevisions) {
+    if (settingsRevisions) {
       const appId = input.appId ?? ('default' as AppId);
       const {
         importWorkstationSettings,
@@ -193,23 +212,25 @@ export async function syncRuntimeSettingsFromProjection(input: {
         SettingsStaleMutationError,
       } = await import('./settings-import-service.js');
       try {
-        await importWorkstationSettings(
-          {
-            runtimeHome: input.runtimeHome,
-            ops: input.ops,
-            repositories: input.repositories,
-            appId,
-            previousSettings: settings,
-            reloadRuntimeState: input.reloadRuntimeState,
-            revisionMirror: {
-              settingsRevisions: input.settingsRevisions,
-              pool: input.pool,
-              createdBy: input.createdBy ?? 'projection-sync',
+        await timeSettingsSyncStep('import', () =>
+          importWorkstationSettings(
+            {
+              runtimeHome: input.runtimeHome,
+              ops: input.ops,
+              repositories: input.repositories,
+              appId,
+              previousSettings: settings,
+              reloadRuntimeState: input.reloadRuntimeState,
+              revisionMirror: {
+                settingsRevisions,
+                pool: input.pool,
+                createdBy: input.createdBy ?? 'projection-sync',
+              },
+              revisionMirrorRequired: true,
+              leases: input.leases,
             },
-            revisionMirrorRequired: true,
-            leases: input.leases,
-          },
-          exported,
+            exported,
+          ),
         );
         return;
       } catch (err) {
