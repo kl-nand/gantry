@@ -10,6 +10,8 @@ type UploadOptions = {
   createdBy?: string;
 };
 
+const SKILL_INSTALL_TIMEOUT_MS = 5 * 60_000;
+
 function usage(): string {
   return [
     'Usage:',
@@ -94,13 +96,32 @@ async function installSkill(
   runtimeHome: string,
   options: UploadOptions,
 ): Promise<number> {
+  const signal = AbortSignal.timeout(SKILL_INSTALL_TIMEOUT_MS);
+  try {
+    return await runSkillInstall(runtimeHome, options, signal);
+  } catch (err) {
+    if (!signal.aborted) throw err;
+    throw new Error(
+      'Skill install stopped waiting after 5 minutes. Gantry may still finish the work. ' +
+        `Check with "gantry agent access show ${options.agentId}". ` +
+        'If the skill is missing, run the same install command again. It is safe to repeat.',
+      { cause: err },
+    );
+  }
+}
+
+async function runSkillInstall(
+  runtimeHome: string,
+  options: UploadOptions,
+  signal: AbortSignal,
+): Promise<number> {
   const agentId = normalizeAgentId(options.agentId!);
   const createdBy = options.createdBy ?? 'cli';
-  const uploaded = await uploadSkillResponse(runtimeHome, {
-    ...options,
-    agentId,
-    createdBy,
-  });
+  const uploaded = await uploadSkillResponse(
+    runtimeHome,
+    { ...options, agentId, createdBy },
+    signal,
+  );
   const skill =
     isRecord(uploaded) && isRecord(uploaded.skill) ? uploaded.skill : null;
   const skillId = String(skill?.id ?? '');
@@ -113,6 +134,7 @@ async function installSkill(
     method: 'PUT',
     path: `/v1/agents/${encodedAgentId}/skills/${encodeURIComponent(skillId)}`,
     body: {},
+    signal,
   });
   const capabilityIds = skillActionCapabilityIds(skill);
   if (capabilityIds.length > 0) {
@@ -122,6 +144,7 @@ async function installSkill(
     const current = await controlApiRequest(runtimeHome, {
       method: 'GET',
       path: `/v1/agents/${encodedAgentId}/access`,
+      signal,
     });
     const existing = Array.isArray(
       isRecord(current) ? current.selections : undefined,
@@ -149,6 +172,7 @@ async function installSkill(
           ...capabilityIds.map((id) => ({ id, version: 'catalog' })),
         ]),
       },
+      signal,
     });
   }
   p.note(
@@ -169,6 +193,7 @@ async function installSkill(
 async function uploadSkillResponse(
   runtimeHome: string,
   options: UploadOptions,
+  signal: AbortSignal,
 ): Promise<unknown> {
   const zipPath = path.resolve(options.zipPath!);
   if (!fs.existsSync(zipPath) || !fs.statSync(zipPath).isFile()) {
@@ -180,6 +205,7 @@ async function uploadSkillResponse(
     path: `/v1/skills/install${uploadQuery(options)}`,
     body: zip,
     contentType: 'application/zip',
+    signal,
     missingKeyMessage:
       'GANTRY_CONTROL_API_KEYS_JSON with at least one complete key record is required for skill install.',
   });
