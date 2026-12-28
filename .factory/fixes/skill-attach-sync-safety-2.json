@@ -1,0 +1,19 @@
+{
+  "accounting_since": "2026-12-28T10:00:23.360123+00:00",
+  "base": "42724b9ac33e0402e4e62e53f3fef656ce0f4562",
+  "branch": "fix/skill-attach-sync-safety-2",
+  "done_when": "Every settings sync logs the time per step; a failed sync undoes only what the request changed; gantry skill install stops after 5 minutes and says what to check",
+  "fix_kind": "backend",
+  "fix_kind_explicit": true,
+  "human_touches": 0,
+  "kind": "fix",
+  "status": "started",
+  "steps": [
+    {
+      "at": "2026-12-28T10:00:23.122579+00:00",
+      "step": "start"
+    }
+  ],
+  "touch_tracking": true,
+  "why": "Attaching a skill can hang with no sign of where, a failed settings sync detaches a skill that was already working, and skill install waits forever"
+}
